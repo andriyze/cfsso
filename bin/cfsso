@@ -1,0 +1,817 @@
+#!/usr/bin/python3 -I
+"""cfsso: short-lived Cloudflare API tokens, unlocked with a YubiKey.
+
+A long-lived "seed" token (Cloudflare's "Create Additional Tokens" template) is kept
+encrypted to the YubiKeys with age. `cfsso login <role>` decrypts it (PIN + touch), mints a
+child token that Cloudflare itself expires, and stores the child in the macOS Keychain
+(on Linux, experimentally: the desktop keyring or a private in-memory file).
+`cfsso exec -- <command>` runs a command with that child token in its environment.
+"""
+import datetime as dt
+import getpass
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+
+API = "https://api.cloudflare.com/client/v4"
+HOME = os.path.expanduser("~")
+CONFIG_DIR = os.path.join(HOME, ".config", "cfsso")
+STATE_DIR = os.path.join(HOME, ".local", "state", "cfsso")
+CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
+SEED_FILE = os.path.join(CONFIG_DIR, "seed.age")
+SELF = os.path.realpath(__file__)
+BIN_DIR = os.path.dirname(SELF)
+ROLES_FILE = os.path.join(os.path.dirname(BIN_DIR), "roles.json")
+KEYCHAIN_SERVICE = "cfsso"
+SECURITY = "/usr/bin/security"
+DEFAULT_ROLE = "deploy"
+ROLE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+# Where each kind of permission applies, and how Cloudflare labels that scope.
+SCOPE_SUFFIX = {"account": "api.account", "zone": "api.account.zone", "user": "api.user"}
+EXPIRY_MARGIN = dt.timedelta(seconds=60)
+MAX_PAGES = 100
+
+
+class Fail(Exception):
+    """An error to show the user without a traceback."""
+
+
+def utcnow():
+    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+
+
+def parse_time(text):
+    return dt.datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+
+
+def format_time(moment):
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def validate_role_name(name):
+    if not isinstance(name, str) or not ROLE_NAME_RE.match(name):
+        raise Fail(f"invalid role name '{name}': use only letters, digits, '-' and '_'")
+    return name
+
+
+def load_json(path, what):
+    try:
+        with open(path) as handle:
+            data = json.load(handle)
+    except FileNotFoundError:
+        raise Fail(f"{what} not found: {path}")
+    except json.JSONDecodeError as error:
+        raise Fail(f"{what} is not valid JSON ({path}): {error.msg}")
+    except OSError as error:
+        raise Fail(f"could not read {what} ({path}): {error.strerror or error}")
+    if not isinstance(data, dict):
+        raise Fail(f"{what} must be a JSON object: {path}")
+    return data
+
+
+def load_config():
+    config = load_json(CONFIG_FILE, "config")
+    for key in ("account_id", "user_id"):
+        value = config.get(key)
+        if not isinstance(value, str) or not value.strip():
+            raise Fail(f"{CONFIG_FILE} is missing '{key}'")
+    identities = config.get("identities")
+    if (not isinstance(identities, list) or not identities
+            or not all(isinstance(path, str) and path.strip() for path in identities)):
+        raise Fail(f"{CONFIG_FILE} 'identities' must be a non-empty list of paths")
+    return config
+
+
+def roles_path():
+    """Prefer ~/.config/cfsso/roles.json when present, otherwise use the bundled roles.json."""
+    override = os.path.join(CONFIG_DIR, "roles.json")
+    return override if os.path.exists(override) else ROLES_FILE
+
+
+def load_roles():
+    roles = load_json(roles_path(), "roles file")
+    for name in roles:
+        validate_role_name(name)
+    return roles
+
+
+def load_role(name):
+    roles = load_roles()
+    if name not in roles:
+        raise Fail(f"unknown role '{name}'; roles: {', '.join(roles)}")
+    role = roles[name]
+    if not isinstance(role, dict):
+        raise Fail(f"role '{name}' must be a JSON object")
+    return role
+
+
+def role_names():
+    return list(load_roles())
+
+
+def ensure_private_dir(path, what):
+    """Create a 0700 directory if needed and verify it is a real directory owned by us."""
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    info = os.lstat(path)
+    if not stat.S_ISDIR(info.st_mode):
+        raise Fail(f"{what} is not a directory: {path}")
+    if info.st_uid != os.getuid():
+        raise Fail(f"{what} is not owned by you: {path}")
+    if info.st_mode & 0o077:
+        os.chmod(path, 0o700)
+
+
+def atomic_write_private(path, data, mode="w"):
+    """Write data to a private (0600) temp file in the same directory and atomically replace path."""
+    fd, tmp = tempfile.mkstemp(prefix=".cfsso-", dir=os.path.dirname(path))
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, mode) as handle:
+            handle.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+# --- Cloudflare API ---------------------------------------------------------------------
+
+def api_request(method, path, token, body=None):
+    request = urllib.request.Request(API + path, method=method)
+    request.add_header("Authorization", "Bearer " + token)
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        request.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(request, data=data, timeout=30) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as error:
+        detail = ""
+        try:
+            with error:
+                parsed = json.load(error)
+            if isinstance(parsed, dict):
+                errors = parsed.get("errors") or []
+                if isinstance(errors, list):
+                    detail = "; ".join(
+                        f"[{e.get('code')}] {e.get('message')}"
+                        for e in errors if isinstance(e, dict)
+                    )
+        except (ValueError, OSError):
+            pass
+        raise Fail(f"Cloudflare refused {method} {path}: HTTP {error.code} {detail}".rstrip())
+    except urllib.error.URLError as error:
+        raise Fail(f"could not reach Cloudflare: {error.reason}")
+    except (TimeoutError, OSError) as error:
+        raise Fail(f"could not reach Cloudflare: {error}")
+    except ValueError:
+        raise Fail(f"Cloudflare returned invalid JSON for {method} {path}")
+    if not isinstance(payload, dict) or not payload.get("success"):
+        errors = payload.get("errors") if isinstance(payload, dict) else payload
+        raise Fail(f"Cloudflare reported failure for {method} {path}: {errors}")
+    return payload
+
+
+def api(method, path, token, body=None):
+    return api_request(method, path, token, body)["result"]
+
+
+def api_list(path, token, per_page=50):
+    """Fetch all pages from a Cloudflare GET endpoint."""
+    sep = "&" if "?" in path else "?"
+    items = []
+    for page in range(1, MAX_PAGES + 1):
+        if page == 1 and per_page is None:
+            page_path = path
+        elif per_page is None:
+            page_path = f"{path}{sep}page={page}"
+        else:
+            page_path = f"{path}{sep}per_page={per_page}&page={page}"
+        payload = api_request("GET", page_path, token)
+        result = payload.get("result") or []
+        items.extend(result)
+        info = payload.get("result_info")
+        if not isinstance(info, dict):
+            break
+        total_pages = info.get("total_pages")
+        if not total_pages or page >= total_pages or not result:
+            break
+    return items
+
+
+def build_policies(role, groups, account_id, user_id):
+    """Turn a role's permission names into Cloudflare token policies, one per scope."""
+    resources = {
+        "account": {f"com.cloudflare.api.account.{account_id}": "*"},
+        "zone": {f"com.cloudflare.api.account.{account_id}": {"com.cloudflare.api.account.zone.*": "*"}},
+        "user": {f"com.cloudflare.api.user.{user_id}": "*"},
+    }
+    policies, unknown = [], []
+    for scope, suffix in SCOPE_SUFFIX.items():
+        wanted = role.get(scope, [])
+        if not wanted:
+            continue
+        # The same name can exist in two scopes (for example Access permissions), so match both.
+        by_name = {g["name"]: g["id"] for g in groups
+                   if any(s.endswith(suffix) for s in g.get("scopes", []))}
+        unknown += [f"{scope}: {name}" for name in wanted if name not in by_name]
+        policies.append({
+            "effect": "allow",
+            "resources": resources[scope],
+            "permission_groups": [{"id": by_name[n]} for n in wanted if n in by_name],
+        })
+    if unknown:
+        raise Fail("roles.json names permissions Cloudflare does not have: " + "; ".join(unknown))
+    if not policies:
+        raise Fail("role grants no permissions")
+    return policies
+
+
+# --- Seed token (age + YubiKey) -----------------------------------------------------------
+
+def run(args, **kwargs):
+    try:
+        return subprocess.run(args, **kwargs)
+    except FileNotFoundError:
+        raise Fail(f"required program not found: {args[0]}")
+
+
+def plugged_serials():
+    result = run(["age-plugin-yubikey", "--list-all"], capture_output=True, text=True)
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()
+        suffix = f": {detail}" if detail else ""
+        raise Fail(f"age-plugin-yubikey could not list YubiKeys{suffix}")
+    return set(re.findall(r"Serial:\s*(\d+)", result.stdout))
+
+
+def read_identity_file(path):
+    expanded = os.path.expanduser(path)
+    try:
+        with open(expanded) as handle:
+            return expanded, handle.read()
+    except OSError as error:
+        raise Fail(f"could not read identity file {path}: {error.strerror or error}")
+
+
+def usable_identities(config):
+    """Identity files for the YubiKeys that are plugged in right now."""
+    plugged = plugged_serials()
+    usable = []
+    for path in config["identities"]:
+        expanded, text = read_identity_file(path)
+        serial = re.search(r"Serial:\s*(\d+)", text)
+        if serial and serial.group(1) in plugged:
+            usable.append(expanded)
+    if not usable:
+        raise Fail("no YubiKey with a cfsso identity is plugged in")
+    return usable
+
+
+def recipients(config):
+    found = []
+    for path in config["identities"]:
+        _expanded, text = read_identity_file(path)
+        matches = re.findall(r"^#[ \t]*Recipient:[ \t]*(age1(?:yubikey|tagpq|tag)1\S+)[ \t]*$",
+                             text, re.MULTILINE)
+        if len(matches) != 1:
+            raise Fail(f"expected one YubiKey recipient in {path}")
+        found.append(matches[0])
+    if any(key.startswith("age1tagpq1") for key in found) and not all(
+            key.startswith("age1tagpq1") for key in found):
+        raise Fail("cannot mix hybrid and classical seed recipients")
+    return found
+
+
+def decrypt_seed(config):
+    if not os.path.exists(SEED_FILE):
+        raise Fail("no seed token stored yet; run: cfsso seed")
+    args = ["age", "--decrypt"]
+    for path in usable_identities(config):
+        args += ["-i", path]
+    print("cfsso: unlocking the seed token: enter the YubiKey PIN if asked, then touch the key",
+          file=sys.stderr)
+    result = run(args + [SEED_FILE], stdout=subprocess.PIPE)
+    if result.returncode != 0:
+        raise Fail("could not decrypt the seed token")
+    return result.stdout.decode().strip()
+
+
+# --- Session token stores ---------------------------------------------------------------
+#
+# Each store keeps one token per role. macOS uses the Keychain. Linux support is
+# experimental: the desktop keyring through secret-tool when a session bus is available,
+# otherwise a private file under XDG_RUNTIME_DIR, which is in memory and cleared at logout.
+
+def keychain_store(role, token):
+    validate_role_name(role)
+    # Sent on stdin (hex-encoded) so the token never appears in argv or needs shell escaping.
+    command = (f'add-generic-password -U -s {KEYCHAIN_SERVICE} -a {role} '
+               f'-l "cfsso {role} session" -X {token.encode().hex()}\n')
+    return run([SECURITY, "-i"], input=command, text=True, capture_output=True).returncode == 0
+
+
+def keychain_read(role):
+    validate_role_name(role)
+    result = run([SECURITY, "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", role, "-w"],
+                 capture_output=True, text=True)
+    return result.stdout.strip() or None if result.returncode == 0 else None
+
+
+def keychain_delete(role):
+    validate_role_name(role)
+    run([SECURITY, "delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", role],
+        capture_output=True)
+
+
+def secret_tool_store(role, token):
+    validate_role_name(role)
+    args = ["secret-tool", "store", f"--label=cfsso {role} session",
+            "service", KEYCHAIN_SERVICE, "account", role]
+    return run(args, input=token, text=True, capture_output=True).returncode == 0
+
+
+def secret_tool_read(role):
+    validate_role_name(role)
+    result = run(["secret-tool", "lookup", "service", KEYCHAIN_SERVICE, "account", role],
+                 capture_output=True, text=True)
+    return result.stdout.strip() or None if result.returncode == 0 else None
+
+
+def secret_tool_delete(role):
+    validate_role_name(role)
+    run(["secret-tool", "clear", "service", KEYCHAIN_SERVICE, "account", role], capture_output=True)
+
+
+def runtime_file(role):
+    validate_role_name(role)
+    base = os.environ.get("XDG_RUNTIME_DIR")
+    if not base:
+        raise Fail("XDG_RUNTIME_DIR is not set, so there is nowhere safe to keep the session token")
+    try:
+        info = os.lstat(base)
+    except OSError:
+        raise Fail("XDG_RUNTIME_DIR does not exist, so there is nowhere safe to keep the session token")
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or (info.st_mode & 0o077):
+        raise Fail(f"XDG_RUNTIME_DIR must be a private (0700) directory owned by you: {base}")
+    return os.path.join(base, "cfsso", role + ".token")
+
+
+def runtime_file_store(role, token):
+    path = runtime_file(role)
+    ensure_private_dir(os.path.dirname(path), "runtime token directory")
+    atomic_write_private(path, token)
+    return True
+
+
+def runtime_file_read(role):
+    path = runtime_file(role)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise Fail(f"could not read runtime token ({path}): {error.strerror or error}")
+    with os.fdopen(fd) as handle:
+        return handle.read().strip() or None
+
+
+def runtime_file_delete(role):
+    try:
+        os.remove(runtime_file(role))
+    except FileNotFoundError:
+        pass
+
+
+STORES = {
+    "keychain": (keychain_store, keychain_read, keychain_delete),
+    "secret-tool": (secret_tool_store, secret_tool_read, secret_tool_delete),
+    "runtime-file": (runtime_file_store, runtime_file_read, runtime_file_delete),
+}
+
+
+def default_store():
+    """The store for new sessions on this machine; CFSSO_STORE overrides the choice."""
+    chosen = os.environ.get("CFSSO_STORE")
+    if chosen:
+        if chosen not in STORES:
+            raise Fail(f"CFSSO_STORE must be one of: {', '.join(STORES)}")
+        return chosen
+    if sys.platform == "darwin":
+        return "keychain"
+    if shutil.which("secret-tool") and os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+        return "secret-tool"
+    return "runtime-file"
+
+
+def session_store(role, token):
+    """Save a session token and return the name of the store that holds it."""
+    name = default_store()
+    save, read, _delete = STORES[name]
+    if not save(role, token) or read(role) != token:
+        raise Fail(f"could not store the session token ({name})")
+    return name
+
+
+def session_read(role):
+    """The stored token for a role, read from the store recorded at login."""
+    state = read_state(role)
+    if not state:
+        return None
+    name = state.get("store", "keychain")
+    if name not in STORES:
+        raise Fail(f"unknown token store '{name}' in {state_path(role)}")
+    return STORES[name][1](role)
+
+
+def session_delete(role):
+    names = set()
+    try:
+        names.add(default_store())
+    except Fail:
+        pass
+    try:
+        state = read_state(role)
+    except Fail:
+        state = None
+    if state:
+        names.add(state.get("store", "keychain"))
+    for name in names:
+        if name not in STORES:
+            continue
+        try:
+            STORES[name][2](role)
+        except Fail:
+            pass
+
+
+def state_path(role):
+    validate_role_name(role)
+    return os.path.join(STATE_DIR, role + ".json")
+
+
+def read_state(role):
+    path = state_path(role)
+    try:
+        with open(path) as handle:
+            data = json.load(handle)
+    except FileNotFoundError:
+        return None
+    except json.JSONDecodeError as error:
+        raise Fail(f"session state is not valid JSON ({path}): {error.msg}")
+    except OSError as error:
+        raise Fail(f"could not read session state ({path}): {error.strerror or error}")
+    if not isinstance(data, dict):
+        raise Fail(f"corrupted session state ({path})")
+    return data
+
+
+def write_state(role, state):
+    ensure_private_dir(STATE_DIR, "state directory")
+    atomic_write_private(state_path(role), json.dumps(state))
+
+
+def clear_local(role):
+    session_delete(role)
+    try:
+        os.remove(state_path(role))
+    except FileNotFoundError:
+        pass
+
+
+def time_left(role, now=None):
+    """Time remaining on a role's session, or None when there is no usable session."""
+    state = read_state(role)
+    if not state:
+        return None
+    try:
+        expires_on = parse_time(state["expires_on"])
+    except (KeyError, TypeError, ValueError):
+        raise Fail(f"corrupted session expiry in {state_path(role)}")
+    left = expires_on - (now or utcnow())
+    return left if left > EXPIRY_MARGIN else None
+
+
+def describe(delta):
+    minutes = int(delta.total_seconds() // 60)
+    return f"{minutes // 60}h {minutes % 60:02d}m"
+
+
+# --- Commands -----------------------------------------------------------------------------
+
+def cmd_seed(args):
+    if args:
+        raise Fail("usage: cfsso seed")
+    config = load_config()
+    print("Create the seed token in the Cloudflare dashboard:\n"
+          "  My Profile -> API Tokens -> Create Token -> 'Create Additional Tokens' template.\n"
+          "Paste it below. It is not shown, and is stored only encrypted to the YubiKeys.")
+    seed = getpass.getpass("Seed token: ").strip()
+    if not seed:
+        raise Fail("no token entered")
+    check = api("GET", "/user/tokens/verify", seed)
+    if check.get("status") != "active":
+        raise Fail(f"Cloudflare says the token is {check.get('status')}")
+    keys = recipients(config)
+    ensure_private_dir(CONFIG_DIR, "config directory")
+    fd, tmp = tempfile.mkstemp(prefix=".seed-", dir=CONFIG_DIR)
+    os.close(fd)
+    try:
+        os.chmod(tmp, 0o600)
+        enc_args = ["age", "--encrypt", "-o", tmp]
+        for recipient in keys:
+            enc_args += ["-r", recipient]
+        if run(enc_args, input=seed.encode()).returncode != 0:
+            raise Fail("age could not encrypt the seed token")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, SEED_FILE)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    expiry = check.get("expires_on") or "never"
+    print(f"Stored in {SEED_FILE}, encrypted to {len(keys)} YubiKey(s). "
+          f"Seed token expires: {expiry}.")
+
+
+def cmd_login(args):
+    if len(args) > 1 or (args and args[0].startswith("-")):
+        raise Fail("usage: cfsso login [ROLE]")
+    role_name = args[0] if args else DEFAULT_ROLE
+    role = load_role(role_name)
+    ttl_hours = role.get("ttl_hours")
+    if not isinstance(ttl_hours, (int, float)) or isinstance(ttl_hours, bool) or ttl_hours <= 0:
+        raise Fail(f"role '{role_name}' must have a positive ttl_hours")
+    config = load_config()
+    seed = decrypt_seed(config)
+    groups = api_list("/user/tokens/permission_groups", seed, per_page=None)
+    policies = build_policies(role, groups, config["account_id"], config["user_id"])
+    prefix = f"cfsso-{role_name}-"
+    now = utcnow()
+    expires = now + dt.timedelta(hours=ttl_hours)
+    created = api("POST", "/user/tokens", seed, {
+        "name": prefix + now.strftime("%Y%m%d-%H%M%S"),
+        "policies": policies,
+        "expires_on": format_time(expires),
+    })
+    try:
+        previous = read_state(role_name)
+    except Fail:
+        previous = None
+    try:
+        store = session_store(role_name, created["value"])
+    except BaseException:
+        try:
+            api("DELETE", f"/user/tokens/{created['id']}", seed)
+        except Fail:
+            pass
+        raise
+    if previous:
+        old_store = previous.get("store", "keychain")
+        if old_store != store and old_store in STORES:
+            try:
+                STORES[old_store][2](role_name)
+            except Fail:
+                pass
+    write_state(role_name, {"token_id": created["id"], "expires_on": format_time(expires),
+                            "store": store})
+    try:
+        existing = api_list("/user/tokens", seed)
+    except Fail as error:
+        print(f"cfsso: warning: could not list old {role_name} tokens to clean up: {error}",
+              file=sys.stderr)
+        existing = []
+    for old in existing:
+        if old.get("id") != created["id"] and old.get("name", "").startswith(prefix):
+            try:
+                api("DELETE", f"/user/tokens/{old['id']}", seed)
+            except Fail as error:
+                print(f"cfsso: warning: could not revoke old {role_name} token {old['id']}: {error}",
+                      file=sys.stderr)
+    local = expires.astimezone().strftime("%Y-%m-%d %H:%M")
+    print(f"cfsso: {role_name} session ready for {ttl_hours}h (until {local}).")
+
+
+def cmd_status(args):
+    if args:
+        raise Fail("usage: cfsso status")
+    for role in role_names():
+        left = time_left(role)
+        if left and session_read(role):
+            print(f"{role:8} active, {describe(left)} left")
+        else:
+            print(f"{role:8} no session")
+
+
+def pick_role(explicit):
+    """The role to use: the one asked for, else the first live role (default role first)."""
+    if explicit:
+        return explicit
+    ordered = [DEFAULT_ROLE] + [r for r in role_names() if r != DEFAULT_ROLE]
+    for role in ordered:
+        if time_left(role) and session_read(role):
+            return role
+    return DEFAULT_ROLE
+
+
+def resolve_session(explicit):
+    """Return (role, token_or_None) without reading the token store twice."""
+    if explicit:
+        load_role(explicit)
+        token = session_read(explicit) if time_left(explicit) else None
+        return explicit, token
+    ordered = [DEFAULT_ROLE] + [r for r in role_names() if r != DEFAULT_ROLE]
+    for role in ordered:
+        if time_left(role):
+            token = session_read(role)
+            if token:
+                return role, token
+    load_role(DEFAULT_ROLE)
+    return DEFAULT_ROLE, None
+
+
+def find_real(command):
+    """Find a program on PATH, skipping cfsso's own wrappers of the same name."""
+    if os.sep in command:
+        return command if os.path.isfile(command) and os.access(command, os.X_OK) else None
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        if not folder:
+            continue
+        candidate = os.path.join(folder, command)
+        if (os.path.isfile(candidate) and os.access(candidate, os.X_OK)
+                and os.path.dirname(os.path.realpath(candidate)) != BIN_DIR):
+            return candidate
+    return None
+
+
+def parse_exec_args(args):
+    """Return the requested role, whether a session is optional, and the command."""
+    explicit = os.environ.get("CFSSO_ROLE")
+    setting = os.environ.get("CFSSO_STRICT", "0")
+    if setting not in ("0", "1"):
+        raise Fail("CFSSO_STRICT must be 0 or 1")
+    strict = setting == "1"
+    optional = False
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--":
+            index += 1
+            break
+        if arg == "--role":
+            if index + 1 >= len(args):
+                raise Fail("--role needs a name")
+            explicit = args[index + 1]
+            index += 2
+        elif arg.startswith("--role="):
+            explicit = arg.split("=", 1)[1]
+            if not explicit:
+                raise Fail("--role needs a name")
+            index += 1
+        elif arg == "--strict":
+            strict = True
+            index += 1
+        elif arg == "--if-session":
+            # Used by the cf and wrangler wrappers so commands that need no token still run.
+            optional = True
+            index += 1
+        elif arg.startswith("-"):
+            raise Fail(f"unknown option: {arg}")
+        else:
+            break
+    cmd = args[index:]
+    if not cmd:
+        raise Fail("usage: cfsso exec [--strict] [--role NAME] -- command [args...]")
+    if strict:
+        # Pin the role before resolution and override the wrappers' --if-session.
+        return explicit or DEFAULT_ROLE, False, cmd
+    return explicit, optional, cmd
+
+
+def cmd_exec(args):
+    explicit, optional, cmd = parse_exec_args(args)
+    role, token = resolve_session(explicit)
+    if not token and not optional:
+        raise Fail(f"no active '{role}' session; run: cfsso login {role}")
+    original = cmd[0]
+    program = find_real(original)
+    if program is None and original == "wrangler":
+        # Wrangler is installed per project, so fall back to the project's copy.
+        program, cmd = find_real("npx"), ["npx", "wrangler"] + cmd[1:]
+    if program is None:
+        raise Fail(f"command not found: {original}")
+    env = dict(os.environ)
+    if token:
+        for stale in ("CLOUDFLARE_API_KEY", "CLOUDFLARE_EMAIL", "CF_API_TOKEN", "CF_API_KEY"):
+            env.pop(stale, None)
+        env["CLOUDFLARE_API_TOKEN"] = token
+        env["CLOUDFLARE_ACCOUNT_ID"] = load_config()["account_id"]
+    else:
+        print(f"cfsso: no active session, running {original} without one (cfsso login to start one)",
+              file=sys.stderr)
+    try:
+        os.execve(program, cmd, env)
+    except OSError as error:
+        raise Fail(f"could not run {program}: {error.strerror or error}")
+
+
+def cmd_logout(args):
+    revoke = False
+    names = []
+    for arg in args:
+        if arg == "--revoke":
+            revoke = True
+        elif arg.startswith("-"):
+            raise Fail(f"unknown option: {arg}")
+        else:
+            names.append(arg)
+    names = names or role_names()
+    seed = None
+    failed_revokes = []
+    for role in names:
+        load_role(role)
+        try:
+            state = read_state(role)
+        except Fail as error:
+            if revoke:
+                raise
+            print(f"cfsso: {role}: {error}", file=sys.stderr)
+            state = None
+        revoked = False
+        revoke_failed = False
+        if revoke and state:
+            token_id = state.get("token_id")
+            if not token_id:
+                print(f"cfsso: {role}: session state has no token_id; cannot revoke at Cloudflare",
+                      file=sys.stderr)
+                revoke_failed = True
+                failed_revokes.append(role)
+            else:
+                seed = seed or decrypt_seed(load_config())
+                try:
+                    api("DELETE", f"/user/tokens/{token_id}", seed)
+                    revoked = True
+                except Fail as error:
+                    print(f"cfsso: {role}: could not revoke token {token_id} at Cloudflare: {error}",
+                          file=sys.stderr)
+                    revoke_failed = True
+                    failed_revokes.append(role)
+        if revoke_failed:
+            # Remove the local secret so this machine stops using it, but keep state so --revoke can be retried.
+            session_delete(role)
+            print(f"cfsso: {role} token removed from this machine, but NOT revoked at Cloudflare "
+                  f"(retry: cfsso logout {role} --revoke)")
+        else:
+            clear_local(role)
+            print(f"cfsso: {role} session removed from this machine" + (" and revoked" if revoked else ""))
+    if not revoke:
+        print("cfsso: tokens stay valid at Cloudflare until they expire; use --revoke to cancel them now.")
+    if failed_revokes:
+        raise Fail("could not revoke at Cloudflare: " + ", ".join(failed_revokes))
+
+
+COMMANDS = {"seed": cmd_seed, "login": cmd_login, "status": cmd_status,
+            "exec": cmd_exec, "logout": cmd_logout}
+
+USAGE = """usage:
+  cfsso login [ROLE]              unlock with the YubiKey and start a session (default: deploy)
+  cfsso status                    show sessions and time left
+  cfsso exec [--strict] [--role R] -- CMD
+                                  run CMD with the session token in its environment
+  cfsso logout [ROLE] [--revoke]  remove sessions from this machine; --revoke also cancels them
+  cfsso seed                      store a new seed token (one-time setup)
+
+Set CFSSO_STRICT=1 for exec and the cf/wrangler wrappers, or use exec --strict.
+Strict mode requires a live session for --role, CFSSO_ROLE, or deploy (in that order)."""
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] not in COMMANDS:
+        print(USAGE, file=sys.stderr)
+        return 0 if argv[1:2] in (["-h"], ["--help"], ["help"]) else 2
+    try:
+        COMMANDS[argv[1]](argv[2:])
+    except Fail as error:
+        print(f"cfsso: {error}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

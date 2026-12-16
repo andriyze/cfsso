@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1000" viewBox="0 0 1600 1000" role="img"><title>What happens when deploy expires?</title><rect width="1600" height="1000" fill="#08121f"/>
+<path d="M76 58l17 17-17 17 M107 92h24" stroke="#ffa35b" stroke-width="8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+<text x="150" y="91" fill="#f4f7fa" font-family="Menlo, monospace" font-size="48" font-weight="700" text-anchor="start">cfsso</text>
+<text x="1522" y="88" fill="#ffa35b" font-family="Menlo, monospace" font-size="30" font-weight="700" text-anchor="end">02  /  STRICT MODE</text>
+<text x="72" y="206" fill="#f4f7fa" font-family="Arial, sans-serif" font-size="72" font-weight="700" text-anchor="start">What happens when deploy expires?</text>
+<path d="M76 883H1524" stroke="#314052" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+<text x="76" y="951" fill="#b6c6d8" font-family="Menlo, monospace" font-size="32" font-weight="400" text-anchor="start">github.com/andriyze/cfsso</text>
+<text x="1524" y="951" fill="#b6c6d8" font-family="Arial, sans-serif" font-size="32" font-weight="400" text-anchor="end">Cloudflare CLI  /  Wrangler</text>
+<text x="76" y="275" fill="#69e5c3" font-family="Menlo, monospace" font-size="38" font-weight="700" text-anchor="start">export CFSSO_STRICT=1</text>
+<rect x="76" y="332" width="1448" height="122" rx="24" fill="#101d2c"/>
+<text x="800" y="407" fill="#f4f7fa" font-family="Arial, sans-serif" font-size="45" font-weight="700" text-anchor="middle">A wrapped command requests a session</text>
+<path d="M800 454v44H430v47m-14-14l14 14 14-14" stroke="#ff998b" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+<rect x="76" y="560" width="708" height="274" rx="24" fill="#101d2c"/>
+<text x="109" y="618" fill="#f4f7fa" font-family="Menlo, monospace" font-size="38" font-weight="700" text-anchor="start">cf …</text>
+<text x="109" y="678" fill="#ff998b" font-family="Menlo, monospace" font-size="30" font-weight="700" text-anchor="start">deploy  /  EXPIRED</text>
+<text x="109" y="747" fill="#f4f7fa" font-family="Arial, sans-serif" font-size="46" font-weight="700" text-anchor="start">Stop before launch</text>
+<text x="109" y="799" fill="#b6c6d8" font-family="Arial, sans-serif" font-size="34" font-weight="400" text-anchor="start">No native login or switch to admin.</text>
+<path d="M800 454v44H1170v47m-14-14l14 14 14-14" stroke="#69e5c3" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+<rect x="816" y="560" width="708" height="274" rx="24" fill="#101d2c"/>
+<text x="849" y="618" fill="#f4f7fa" font-family="Menlo, monospace" font-size="38" font-weight="700" text-anchor="start">CFSSO_ROLE=admin cf …</text>
+<text x="849" y="678" fill="#69e5c3" font-family="Menlo, monospace" font-size="30" font-weight="700" text-anchor="start">admin  /  ACTIVE</text>
+<text x="849" y="747" fill="#f4f7fa" font-family="Arial, sans-serif" font-size="46" font-weight="700" text-anchor="start">Run with admin</text>
+<text x="849" y="799" fill="#b6c6d8" font-family="Arial, sans-serif" font-size="34" font-weight="400" text-anchor="start">Only when explicitly selected.</text>
+</svg>

@@ -1,0 +1,50 @@
+{
+  "deploy": {
+    "ttl_hours": 12,
+    "account": [
+      "Workers Scripts Write",
+      "Workers KV Storage Write",
+      "Workers R2 Storage Write",
+      "Workers Tail Read",
+      "Workers Observability Read",
+      "Account Settings Read"
+    ],
+    "zone": [
+      "Workers Routes Write",
+      "Zone Read"
+    ],
+    "user": [
+      "User Details Read",
+      "Memberships Read"
+    ]
+  },
+  "admin": {
+    "ttl_hours": 4,
+    "account": [
+      "Workers Scripts Write",
+      "Workers KV Storage Write",
+      "Workers R2 Storage Write",
+      "Workers Tail Read",
+      "Workers Observability Read",
+      "Account Settings Read",
+      "Account Rulesets Write",
+      "Access: Apps and Policies Write",
+      "Access: Organizations, Identity Providers, and Groups Read"
+    ],
+    "zone": [
+      "Workers Routes Write",
+      "Zone Read",
+      "Zone Settings Write",
+      "DNS Write",
+      "Zone WAF Write",
+      "Zone Transform Rules Write",
+      "Managed headers Write",
+      "Cache Purge",
+      "Analytics Read"
+    ],
+    "user": [
+      "User Details Read",
+      "Memberships Read"
+    ]
+  }
+}

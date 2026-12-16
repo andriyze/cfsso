@@ -1,0 +1,3 @@
+#!/bin/sh
+# Runs wrangler (the project copy via npx if needed), with the current cfsso session token when there is one.
+exec cfsso exec --if-session -- wrangler "$@"
